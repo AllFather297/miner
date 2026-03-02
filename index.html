@@ -1,0 +1,214 @@
+import random
+import asyncio
+import logging
+from aiogram import Bot, Dispatcher, types
+from aiogram.filters import Command
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+
+# --- КОНФИГУРАЦИЯ ---
+TOKEN = "ВАШ_ТОКЕН_ОТ_BOTFATHER"
+BOARD_SIZE = 10  # Размер поля 10x10
+MINES_COUNT = 15 # Количество мин
+
+# --- ЛОГИКА ИГРЫ ---
+
+class MinesweeperGame:
+    def __init__(self, size=BOARD_SIZE, mines=MINES_COUNT):
+        self.size = size
+        self.mines_count = mines
+        self.board = [['0' for _ in range(size)] for _ in range(size)]
+        self.mines = set()
+        self.revealed = set()
+        self.flags = set()
+        self.game_over = False
+        self.flag_mode = False # Режим установки флагов
+        
+        self._place_mines()
+        self._calculate_numbers()
+
+    def _place_mines(self):
+        while len(self.mines) < self.mines_count:
+            r = random.randint(0, self.size - 1)
+            c = random.randint(0, self.size - 1)
+            self.mines.add((r, c))
+
+    def _calculate_numbers(self):
+        for r in range(self.size):
+            for c in range(self.size):
+                if (r, c) in self.mines:
+                    continue
+                count = 0
+                for i in range(-1, 2):
+                    for j in range(-1, 2):
+                        if (r + i, c + j) in self.mines:
+                            count += 1
+                self.board[r][c] = str(count) if count > 0 else '0'
+
+    def _get_neighbors(self, r, c):
+        for i in range(-1, 2):
+            for j in range(-1, 2):
+                nr, nc = r + i, c + j
+                if 0 <= nr < self.size and 0 <= nc < self.size:
+                    yield nr, nc
+
+    def reveal(self, r, c):
+        if (r, c) in self.flags or (r, c) in self.revealed:
+            return False
+        
+        if (r, c) in self.mines:
+            self.game_over = True
+            return True # Проигрыш
+
+        self.revealed.add((r, c))
+        
+        # Если клетка пустая (0), открываем соседей (Flood Fill)
+        if self.board[r][c] == '0':
+            for nr, nc in self._get_neighbors(r, c):
+                if (nr, nc) not in self.revealed:
+                    self.reveal(nr, nc)
+        return False
+
+    def toggle_flag(self, r, c):
+        if (r, c) in self.revealed:
+            return
+        if (r, c) in self.flags:
+            self.flags.remove((r, c))
+        else:
+            self.flags.add((r, c))
+
+    def check_win(self):
+        # Победа, если открыты все клетки без мин
+        total_cells = self.size * self.size
+        return len(self.revealed) == total_cells - self.mines_count
+
+    def render(self):
+        text = ""
+        keyboard = []
+        
+        # Эмодзи для чисел
+        num_emojis = {'1': '1️⃣', '2': '2️⃣', '3': '3️⃣', '4': '4️⃣', 
+                      '5': '5️⃣', '6': '6️⃣', '7': '7️⃣', '8': '8️⃣'}
+
+        for r in range(self.size):
+            row_buttons = []
+            for c in range(self.size):
+                if (r, c) in self.mines and self.game_over:
+                    # Взрыв
+                    cell_text = "💣"
+                    callback = "none"
+                elif (r, c) in self.flags:
+                    cell_text = "🚩"
+                    callback = f"flag_{r}_{c}"
+                elif (r, c) in self.revealed:
+                    val = self.board[r][c]
+                    cell_text = num_emojis.get(val, "⬜") # 0 - это пустота (⬜)
+                    callback = "none"
+                else:
+                    cell_text = "⬛" # Закрытая клетка
+                    callback = f"open_{r}_{c}"
+                
+                # Кнопка
+                btn = InlineKeyboardButton(text=cell_text, callback_data=callback)
+                row_buttons.append(btn)
+            
+            keyboard.append(row_buttons)
+
+        # Добавляем кнопку переключения режима флага и рестарта
+        mode_text = "🚩 Флаг: ВКЛ" if self.flag_mode else "⛏️ Копать: ВКЛ"
+        mode_btn = InlineKeyboardButton(text=mode_text, callback_data="toggle_mode")
+        restart_btn = InlineKeyboardButton(text="🔄 Заново", callback_data="restart")
+        
+        keyboard.append([mode_btn, restart_btn])
+        
+        # Формируем текст статуса
+        if self.game_over:
+            text = "💥 **ВЗРЫВ!** Вы проиграли.\n"
+        elif self.check_win():
+            text = "🎉 **ПОБЕДА!** Все мины найдены.\n"
+        else:
+            text = f"🧩 Сапер | Мин: {self.mines_count} | Флагов: {len(self.flags)}\n"
+            
+        return text, InlineKeyboardMarkup(inline_keyboard=keyboard)
+
+# --- БОТ ---
+
+# Хранилище игр: {chat_id: MinesweeperGame}
+user_games = {}
+
+logging.basicConfig(level=logging.INFO)
+bot = Bot(token=TOKEN)
+dp = Dispatcher()
+
+@dp.message(Command("start"))
+async def cmd_start(message: types.Message):
+    game = MinesweeperGame()
+    user_games[message.chat.id] = game
+    text, kb = game.render()
+    await message.answer(text, reply_markup=kb, parse_mode="Markdown")
+
+@dp.callback_query()
+async def process_callback(callback: types.CallbackQuery):
+    chat_id = callback.message.chat.id
+    
+    if chat_id not in user_games:
+        # Если игры нет (например, после перезагрузки бота), создаем новую
+        game = MinesweeperGame()
+        user_games[chat_id] = game
+
+    game = user_games[chat_id]
+    
+    # Если игра уже закончена, разрешаем только рестарт или смену режима
+    if game.game_over or game.check_win():
+        if callback.data == "restart":
+            new_game = MinesweeperGame()
+            user_games[chat_id] = new_game
+            text, kb = new_game.render()
+            await callback.message.edit_text(text, reply_markup=kb, parse_mode="Markdown")
+        elif callback.data == "toggle_mode":
+            game.flag_mode = not game.flag_mode
+            text, kb = game.render()
+            await callback.message.edit_text(text, reply_markup=kb, parse_mode="Markdown")
+        await callback.answer()
+        return
+
+    data = callback.data.split("_")
+    action = data[0]
+    
+    if action == "open":
+        r, c = int(data[1]), int(data[2])
+        if game.flag_mode:
+            # Если включен режим флага, ставим флаг вместо открытия
+            game.toggle_flag(r, c)
+        else:
+            # Обычное открытие
+            is_loss = game.reveal(r, c)
+            if is_loss:
+                game.game_over = True
+        
+    elif action == "flag":
+        # Прямое нажатие на флаг (если кликнули на уже поставленный флаг)
+        game.toggle_flag(int(data[1]), int(data[2]))
+        
+    elif action == "toggle_mode":
+        game.flag_mode = not game.flag_mode
+        
+    elif action == "restart":
+        new_game = MinesweeperGame()
+        user_games[chat_id] = new_game
+        game = new_game
+
+    # Обновляем сообщение
+    text, kb = game.render()
+    try:
+        await callback.message.edit_text(text, reply_markup=kb, parse_mode="Markdown")
+    except Exception:
+        # Игнорируем ошибку, если текст сообщения не изменился (Telegram restriction)
+        pass
+    
+    await callback.answer()
+
+async def main():
+    await dp.start_polling(bot)
+
+if __name__ == "__main__":
+    asyncio.run(main())
